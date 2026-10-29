@@ -10727,6 +10727,34 @@ func TestAdvertiseRoute_InvalidPrefix(t *testing.T) {
 	}
 }
 
+func TestEditRoutePrefs(t *testing.T) {
+	b := newTestLocalBackend(t)
+	edit := func(table string, metric int) error {
+		_, err := b.EditPrefs(&ipn.MaskedPrefs{
+			Prefs:          ipn.Prefs{RouteTable: table, RouteMetric: metric},
+			RouteTableSet:  true,
+			RouteMetricSet: true,
+		})
+		return err
+	}
+	if err := edit("main", 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit("100", 0); err == nil {
+		t.Error("accepted an unsupported route table")
+	}
+	if err := edit("", -1); err == nil {
+		t.Error("accepted a negative route metric")
+	}
+	// Invalid edits must leave the last valid router configuration intact.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cfg := b.routerConfigLocked(&wgcfg.Config{}, b.pm.CurrentPrefs(), &netmap.NetworkMap{})
+	if cfg.RouteTable != "main" || cfg.RouteMetric != 4096 {
+		t.Fatalf("router got table %q metric %d, want main metric 4096", cfg.RouteTable, cfg.RouteMetric)
+	}
+}
+
 // TestEditPrefs_InvalidAdvertiseRoutes tests that EditPrefs (used by the local
 // API) rejects routes with non-address bits set.
 func TestEditPrefs_InvalidAdvertiseRoutes(t *testing.T) {

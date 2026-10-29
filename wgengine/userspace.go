@@ -924,6 +924,9 @@ func (e *userspaceEngine) Reconfig(cfg *wgcfg.Config, routerCfg *router.Config, 
 		routerErr = e.router.Set(routerCfg)
 		e.health.SetRouterHealth(routerErr)
 		if routerErr != nil {
+			// Set may have applied only part of a table or metric change.
+			// Retry on the next Reconfig even if the desired routes are unchanged.
+			e.lastRouter = nil
 			e.logf("wgengine: Reconfig: router config failed (%v); continuing to DNS config so name resolution still works", routerErr)
 		}
 	}
