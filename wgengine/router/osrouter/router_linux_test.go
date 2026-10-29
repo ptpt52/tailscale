@@ -143,7 +143,7 @@ ip rule add -6 pref 5270 table 52
 			name: "no-config",
 			in:   nil,
 			want: `
-up` + basic,
+up`,
 		},
 		{
 			name: "local-addr-only",
@@ -1208,6 +1208,8 @@ func (o *fakeOS) run(args ...string) error {
 		ls = &o.ips
 	case "route":
 		ls = &o.routes
+		// Route additions use the default protocol (boot) implicitly.
+		rest = strings.TrimSuffix(rest, " proto boot")
 	case "rule":
 		ls = &o.rules
 	default:
@@ -1231,7 +1233,17 @@ func (o *fakeOS) run(args ...string) error {
 	case "del":
 		found := false
 		for i, el := range *ls {
-			if el == rest {
+			match := el == rest
+			if args[1] == "rule" && !match {
+				// Real rule deletion matches the supplied selectors; cleanup
+				// deliberately omits fwmark so it can remove older rules too.
+				fields := strings.Fields(el)
+				if mark := slices.Index(fields, "fwmark"); mark >= 0 {
+					fields = slices.Delete(fields, mark, mark+2)
+				}
+				match = strings.Join(fields, " ") == rest
+			}
+			if match {
 				found = true
 				*ls = append((*ls)[:i], (*ls)[i+1:]...)
 				break
@@ -1261,6 +1273,13 @@ func (o *fakeOS) run(args ...string) error {
 
 func (o *fakeOS) output(args ...string) ([]byte, error) {
 	got := strings.Join(args, " ")
+	if len(args) > 4 && (args[1] == "-4" || args[1] == "-6") && args[2] == "route" && args[3] == "show" {
+		want := strings.TrimSuffix(strings.Join(args[4:], " "), " proto boot type unicast")
+		if slices.Contains(o.routes, want) {
+			return []byte(want), nil
+		}
+		return nil, nil
+	}
 
 	if dev, ok := strings.CutPrefix(got, "ip -oneline addr show dev "); ok {
 		// Render o.ips (entries look like "<cidr> dev <ifname>") in a simplified
@@ -1367,6 +1386,7 @@ func TestRuleDeletedEvent(t *testing.T) {
 	fake := NewFakeOS(t)
 	lt, bus := newLinuxRootTest(t)
 	lt.r.nfr = fake.nfr
+	lt.r.policyRulesEnabled = true
 	defer lt.Close()
 	event := netmon.RuleDeleted{
 		Table:    52,
@@ -1394,12 +1414,12 @@ func TestDelRouteIdempotent(t *testing.T) {
 		"2001:DB8::/32", // RFC 3849
 	} {
 		cidr := netip.MustParsePrefix(s)
-		if err := lt.r.addRoute(cidr); err != nil {
+		if err := lt.r.routeBatch().addRoute(cidr); err != nil {
 			t.Error(err)
 			continue
 		}
 		for i := range 2 {
-			if err := lt.r.delRoute(cidr); err != nil {
+			if err := lt.r.routeBatch().delRoute(cidr); err != nil {
 				t.Errorf("delRoute(i=%d): %v", i, err)
 			}
 		}
@@ -1738,9 +1758,7 @@ func TestSetSkipsNetfilterAddonsWhenSetupFails(t *testing.T) {
 }
 
 // testTunIndex is the interface index that routers backed by a fakeOS report
-// for their tunnel interface, which they all name tailscale0. The routers
-// listen to a real network monitor, so a fixed index that no real interface
-// has keeps address changes on the test machine from reaching them. Tests
+// for their tunnel interface, which they all name tailscale0. Tests
 // that use a real tun give it another name and get its real index.
 const testTunIndex = 1 << 30
 
@@ -1769,13 +1787,8 @@ func newTestLinuxRouter(t *testing.T) (*linuxRouter, *fakeOS) {
 // so the test can inject and watch events.
 func newTestLinuxRouterOnBus(t *testing.T, bus *eventbus.Bus) (*linuxRouter, *fakeOS) {
 	t.Helper()
-	mon, err := netmon.New(bus, logger.Discard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mon.Start()
-	t.Cleanup(func() { mon.Close() })
-
+	// Tests inject events on the bus. Real host events must not race fakeOS.
+	mon := netmon.NewStatic()
 	fake := NewFakeOS(t)
 	ht := health.NewTracker(bus)
 	r, err := newUserspaceRouterAdvanced(logger.Discard, "tailscale0", mon, fake, ht, bus)

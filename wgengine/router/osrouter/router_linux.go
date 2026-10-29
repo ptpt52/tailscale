@@ -95,9 +95,9 @@ type linuxRouter struct {
 
 	// interfaceV6UsableMemo memoizes interfaceV6Usable for the duration of a
 	// single Set, so its many getV6Available calls don't each hit /proc. It's
-	// an atomic tri-state (see the memoV6 constants) because getV6Available is
-	// also reached, without holding mu, from the onIPRuleDeleted timer's
-	// justAddIPRules; the unset value there means "read live". See #20447.
+	// an atomic tri-state (see the memoV6 constants). getV6Available is also
+	// reached from the onIPRuleDeleted timer's justAddIPRules; the unset
+	// value outside Set means "read live". See #20447.
 	interfaceV6UsableMemo atomic.Int32
 
 	// ipPolicyPrefBase is the base priority at which ip rules are installed.
@@ -106,20 +106,27 @@ type linuxRouter struct {
 	cmd commandRunner
 	nfr linuxfw.NetfilterRunner
 
-	mu                sync.Mutex
-	addrs             map[netip.Prefix]bool
-	lastScanAddrs     set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
-	serviceAddrs      map[netip.Prefix]bool // service addresses with a loopback rule
-	routes            map[netip.Prefix]bool
-	localRoutes       map[netip.Prefix]bool
-	snatSubnetRoutes  bool
-	statefulFiltering bool
-	connmarkEnabled   bool // whether connmark rules are currently enabled
-	netfilterMode     preftype.NetfilterMode
-	netfilterKind     string
-	cgnatMode         linuxfw.CGNATMode
-	magicsockPortV4   uint16
-	magicsockPortV6   uint16
+	mu                  sync.Mutex
+	routeMetric         int
+	routeTableMain      bool
+	routeTableOverride  string // service setting: "", "52", or "main"
+	routeMetricOverride *int   // nil leaves the profile preference in control
+	routingConfigured   bool
+	policyRulesEnabled  bool // guarded by mu, including the rule restoration timer
+	policyRulesV6       bool // whether IPv6 policy rules are installed
+	addrs               map[netip.Prefix]bool
+	lastScanAddrs       set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
+	serviceAddrs        map[netip.Prefix]bool // service addresses with a loopback rule
+	routes              map[netip.Prefix]bool
+	localRoutes         map[netip.Prefix]bool
+	snatSubnetRoutes    bool
+	statefulFiltering   bool
+	connmarkEnabled     bool // whether connmark rules are currently enabled
+	netfilterMode       preftype.NetfilterMode
+	netfilterKind       string
+	cgnatMode           linuxfw.CGNATMode
+	magicsockPortV4     uint16
+	magicsockPortV6     uint16
 }
 
 func newUserspaceRouter(logf logger.Logf, tunDev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
@@ -136,6 +143,10 @@ func newUserspaceRouter(logf logger.Logf, tunDev tun.Device, netMon *netmon.Moni
 }
 
 func newUserspaceRouterAdvanced(logf logger.Logf, tunname string, netMon *netmon.Monitor, cmd commandRunner, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
+	table, metric, err := linuxRouteOverridesFromEnv()
+	if err != nil {
+		return nil, err
+	}
 	r := &linuxRouter{
 		logf:          logf,
 		tunname:       tunname,
@@ -145,9 +156,11 @@ func newUserspaceRouterAdvanced(logf logger.Logf, tunname string, netMon *netmon
 
 		cmd: cmd,
 
-		ipRuleFixLimiter: rate.NewLimiter(rate.Every(5*time.Second), 10),
-		addrFixLimiter:   rate.NewLimiter(rate.Every(5*time.Second), 10),
-		ipPolicyPrefBase: 5200,
+		ipRuleFixLimiter:    rate.NewLimiter(rate.Every(5*time.Second), 10),
+		addrFixLimiter:      rate.NewLimiter(rate.Every(5*time.Second), 10),
+		ipPolicyPrefBase:    5200,
+		routeTableOverride:  table,
+		routeMetricOverride: metric,
 	}
 	r.interfaceV6Usable = func() bool { return interfaceV6UsableForTun(r.tunname) }
 	ec := bus.Client("router-linux")
@@ -361,6 +374,12 @@ type AddIPRules struct{}
 // about the priority number. We could just do this in response to any netlink
 // change. Filtering by known priority ranges cuts back on some logspam.
 func (r *linuxRouter) onIPRuleDeleted(table uint8, priority uint32) {
+	r.mu.Lock()
+	enabled := r.policyRulesEnabled
+	r.mu.Unlock()
+	if !enabled || r.closed.Load() {
+		return
+	}
 	if int(priority) < r.ipPolicyPrefBase || int(priority) >= (r.ipPolicyPrefBase+100) {
 		// Not our rule.
 		return
@@ -378,7 +397,9 @@ func (r *linuxRouter) onIPRuleDeleted(table uint8, priority uint32) {
 	r.rulesAddedPub.Publish(AddIPRules{})
 
 	time.AfterFunc(rr.Delay()+250*time.Millisecond, func() {
-		if r.ruleRestorePending.Swap(false) && !r.closed.Load() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.ruleRestorePending.Swap(false) && !r.closed.Load() && r.policyRulesEnabled {
 			r.logf("somebody (likely systemd-networkd) deleted ip rules; restoring Tailscale's")
 			r.justAddIPRules()
 		}
@@ -477,8 +498,9 @@ func (r *linuxRouter) restoreAddrs() {
 	}
 	slices.SortFunc(restored, netip.Prefix.Compare)
 	r.logf("somebody removed Tailscale addresses from %s; restored %v", r.tunname, restored)
+	batch := r.routeBatch()
 	for p := range r.routes {
-		if err := r.addRoute(p); err != nil {
+		if err := batch.addRoute(p); err != nil {
 			r.logf("restoring route %v on %s failed: %v", p, r.tunname, err)
 		}
 	}
@@ -490,8 +512,10 @@ func (r *linuxRouter) Up() error {
 	if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
 		return fmt.Errorf("setting netfilter mode: %w", err)
 	}
-	if err := r.addIPRules(); err != nil {
-		return fmt.Errorf("adding IP rules: %w", err)
+	// Preferences are not available until Set. Remove stale rules now, and
+	// defer adding rules until we know whether the main table was selected.
+	if err := r.delIPRules(); err != nil {
+		return fmt.Errorf("removing stale IP rules: %w", err)
 	}
 	if err := r.upInterface(); err != nil {
 		return fmt.Errorf("bringing interface up: %w", err)
@@ -501,17 +525,21 @@ func (r *linuxRouter) Up() error {
 }
 
 func (r *linuxRouter) Close() error {
+	r.closed.Store(true)
+	// Closing the event client waits for callbacks, which can acquire mu.
+	// Drain them before taking the router lock.
+	r.eventClient.Close()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.closed.Store(true)
 	if r.unregNetMon != nil {
 		r.unregNetMon()
 	}
-	r.eventClient.Close()
 
 	// Clean up connmark rules
-	if err := r.nfr.DelConnmarkSaveRule(); err != nil {
-		r.logf("warning: failed to delete connmark rules: %v", err)
+	if r.nfr != nil {
+		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
+			r.logf("warning: failed to delete connmark rules: %v", err)
+		}
 	}
 
 	if err := r.downInterface(); err != nil {
@@ -538,14 +566,12 @@ func (r *linuxRouter) Close() error {
 // to be nil, or the current netfilter to be set to netfilterOff.
 // kind should be either a linuxfw.FirewallMode, or the empty string for auto.
 func (r *linuxRouter) setupNetfilterLocked(kind string) error {
-	r.netfilterKind = kind
-
-	var err error
-	r.nfr, err = linuxfw.New(r.logf, r.netfilterKind)
+	// Keep the previous runner available for cleanup if the switch fails.
+	nfr, err := linuxfw.New(r.logf, kind)
 	if err != nil {
 		return fmt.Errorf("could not create new netfilter: %w", err)
 	}
-
+	r.nfr, r.netfilterKind = nfr, kind
 	return nil
 }
 
@@ -558,25 +584,65 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	// snapshotV6Usable runs now; the closure it returns (trailing ()) is
 	// deferred to clear the memo on return.
 	defer r.snapshotV6Usable()()
-	var errs []error
-	if cfg == nil {
+	isShutdown := cfg == nil || cfg.Equal(&shutdownConfig)
+	if isShutdown {
+		// The deletion helpers use the table and metric tracked on r.
 		cfg = &shutdownConfig
+	} else {
+		cfg = r.withRouteOverrides(cfg)
+		if err := validateRouteConfig(cfg); err != nil {
+			return err
+		}
 	}
 
+	var errs []error
+	if isShutdown {
+		// The engine calls Set(nil) during construction and Set(&router.Config{})
+		// when stopped or needing login, before the saved profile is available.
+		// It must not install default policy rules.
+		if err := r.disablePolicyRules(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	nfrSetupFailed := false
 	if cfg.NetfilterKind != r.netfilterKind {
 		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
 			err = fmt.Errorf("could not disable existing netfilter: %w", err)
 			errs = append(errs, err)
 		} else {
-			r.nfr = nil
 			if err := r.setupNetfilterLocked(cfg.NetfilterKind); err != nil {
 				errs = append(errs, err)
+				nfrSetupFailed = true
 			}
+		}
+	} else if !isShutdown && r.nfr == nil {
+		if err := r.setupNetfilterLocked(cfg.NetfilterKind); err != nil {
+			errs = append(errs, err)
+			nfrSetupFailed = true
 		}
 	}
 
-	if err := r.setNetfilterModeLocked(cfg.NetfilterMode); err != nil {
-		errs = append(errs, err)
+	if !isShutdown {
+		if err := r.reconfigureRouting(cfg); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+	}
+
+	if !nfrSetupFailed {
+		if err := r.setNetfilterModeLocked(cfg.NetfilterMode); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// A skipped add must not be recorded as a successful one by cidrDiff.
+	// Leave IPv6 out of the desired state until the tunnel can use it.
+	if !r.getV6Available() {
+		v4 := *cfg
+		v4.LocalAddrs = withoutIPv6(cfg.LocalAddrs)
+		v4.Routes = withoutIPv6(cfg.Routes)
+		v4.LocalRoutes = withoutIPv6(cfg.LocalRoutes)
+		cfg = &v4
 	}
 
 	newLocalRoutes, err := cidrDiff("localRoute", r.localRoutes, cfg.LocalRoutes, r.addThrowRoute, r.delThrowRoute, r.logf)
@@ -585,11 +651,9 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	}
 	r.localRoutes = newLocalRoutes
 
-	newRoutes, err := cidrDiff("route", r.routes, cfg.Routes, r.addRoute, r.delRoute, r.logf)
-	if err != nil {
+	if err := r.setRoutes(cfg.Routes); err != nil {
 		errs = append(errs, err)
 	}
-	r.routes = newRoutes
 
 	prevAddrs := r.addrs
 	newAddrs, err := cidrDiff("addr", r.addrs, cfg.LocalAddrs, r.addAddress, r.delAddress, r.logf)
@@ -1190,6 +1254,10 @@ func (r *linuxRouter) delAddress(addr netip.Prefix) error {
 func (r *linuxRouter) delAddrRaw(addr netip.Prefix) error {
 	if r.useIPCommand() {
 		if err := r.cmd.run("ip", "addr", "del", addr.String(), "dev", r.tunname); err != nil {
+			// Disabling IPv6 may already have removed the address.
+			if errCode(err) == 2 && strings.Contains(err.Error(), "RTNETLINK answers: Cannot assign requested address") {
+				return nil
+			}
 			return fmt.Errorf("deleting address %q from tunnel interface: %w", addr, err)
 		}
 		return nil
@@ -1198,7 +1266,7 @@ func (r *linuxRouter) delAddrRaw(addr netip.Prefix) error {
 	if err != nil {
 		return fmt.Errorf("deleting address %v, %w", addr, err)
 	}
-	if err := netlink.AddrDel(link, nlAddrOfPrefix(addr)); err != nil {
+	if err := netlink.AddrDel(link, nlAddrOfPrefix(addr)); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
 		return fmt.Errorf("deleting address %v from tunnel interface: %w", addr, err)
 	}
 	return nil
@@ -1354,10 +1422,27 @@ func (r *linuxRouter) delLoopbackRule(addr netip.Addr) error {
 	return nil
 }
 
-// addRoute adds a route for cidr, pointing to the tunnel
-// interface. Fails if the route already exists, or if adding the
-// route fails.
-func (r *linuxRouter) addRoute(cidr netip.Prefix) error {
+// A routeBatch processes distinct prefixes for a single table and metric.
+// Netlink route dumps walk the entire table, so lazily index the tunnel's
+// routes once per batch when checking ownership in the shared main table.
+type routeBatch struct {
+	*linuxRouter
+	mainRoutes set.Set[netip.Prefix]
+}
+
+func (r *linuxRouter) routeBatch() *routeBatch {
+	return &routeBatch{linuxRouter: r}
+}
+
+func (r *linuxRouter) setRoutes(routes []netip.Prefix) error {
+	batch := r.routeBatch()
+	var err error
+	r.routes, err = cidrDiff("route", r.routes, routes, batch.addRoute, batch.delRoute, r.logf)
+	return err
+}
+
+// addRoute adds a route for cidr pointing to the tunnel interface.
+func (r *routeBatch) addRoute(cidr netip.Prefix) error {
 	if !r.getV6Available() && cidr.Addr().Is6() {
 		return nil
 	}
@@ -1368,11 +1453,21 @@ func (r *linuxRouter) addRoute(cidr netip.Prefix) error {
 	if err != nil {
 		return err
 	}
-	return netlink.RouteReplace(&netlink.Route{
-		LinkIndex: linkIndex,
-		Dst:       netipx.PrefixIPNet(cidr.Masked()),
-		Table:     r.routeTable(),
-	})
+	route := r.netlinkRoute(cidr, linkIndex, unix.RTN_UNICAST)
+	if route.Table == tailscaleRouteTable.Num {
+		return netlink.RouteReplace(route)
+	}
+	// main is shared with LAN/WAN routes. Never replace another interface's
+	// route, even if its prefix and metric happen to match ours.
+	err = netlink.RouteAdd(route)
+	if errors.Is(err, errEEXIST) {
+		// Adopt an identical route left on a persistent tun by a prior daemon.
+		if exists, listErr := r.hasNetlinkRoute(linkIndex, cidr); !exists {
+			return fmt.Errorf("adding %v to main with metric %d: %w", cidr, route.Priority, errors.Join(err, listErr))
+		}
+		return nil
+	}
+	return err
 }
 
 // addThrowRoute adds a throw route for the provided cidr.
@@ -1380,7 +1475,7 @@ func (r *linuxRouter) addRoute(cidr netip.Prefix) error {
 // pretending that no route was found. Fails if the route already exists,
 // or if adding the route fails.
 func (r *linuxRouter) addThrowRoute(cidr netip.Prefix) error {
-	if !r.ipRuleAvailable {
+	if !r.ipRuleAvailable || r.routeTableMain {
 		return nil
 	}
 	if !r.getV6Available() && cidr.Addr().Is6() {
@@ -1389,11 +1484,7 @@ func (r *linuxRouter) addThrowRoute(cidr netip.Prefix) error {
 	if r.useIPCommand() {
 		return r.addRouteDef([]string{"throw", normalizeCIDR(cidr)}, cidr)
 	}
-	err := netlink.RouteReplace(&netlink.Route{
-		Dst:   netipx.PrefixIPNet(cidr.Masked()),
-		Table: tailscaleRouteTable.Num,
-		Type:  unix.RTN_THROW,
-	})
+	err := netlink.RouteReplace(r.netlinkRoute(cidr, 0, unix.RTN_THROW))
 	if err != nil {
 		r.logf("THROW ERROR adding %v: %#v", cidr, err)
 	}
@@ -1405,9 +1496,7 @@ func (r *linuxRouter) addRouteDef(routeDef []string, cidr netip.Prefix) error {
 		return nil
 	}
 	args := append([]string{"ip", "route", "add"}, routeDef...)
-	if r.ipRuleAvailable {
-		args = append(args, "table", tailscaleRouteTable.ipCmdArg())
-	}
+	args = r.appendRouteArgs(args, cidr)
 	err := r.cmd.run(args...)
 	if err == nil {
 		return nil
@@ -1419,6 +1508,12 @@ func (r *linuxRouter) addRouteDef(routeDef []string, cidr netip.Prefix) error {
 	// LAN access, Issue 3060). Fortunately in the common case we
 	// use netlink directly instead and don't exercise this code.
 	if errCode(err) == 2 && strings.Contains(err.Error(), "RTNETLINK answers: File exists") {
+		if r.routeTable() == mainRouteTable.Num {
+			// Only adopt our own matching route, never a conflicting LAN route.
+			if exists, checkErr := r.hasRoute(routeDef, cidr); checkErr != nil || !exists {
+				return errors.Join(err, checkErr)
+			}
+		}
 		r.logf("ignoring route add of %v; already exists", cidr)
 		return nil
 	}
@@ -1431,13 +1526,9 @@ var (
 	errEEXIST error = syscall.EEXIST
 )
 
-// delRoute removes the route for cidr pointing to the tunnel
-// interface. Fails if the route doesn't exist, or if removing the
-// route fails.
-func (r *linuxRouter) delRoute(cidr netip.Prefix) error {
-	if !r.getV6Available() && cidr.Addr().Is6() {
-		return nil
-	}
+// delRoute removes the route for cidr pointing to the tunnel interface.
+// A missing route is already in the desired state.
+func (r *routeBatch) delRoute(cidr netip.Prefix) error {
 	if r.useIPCommand() {
 		return r.delRouteDef([]string{normalizeCIDR(cidr), "dev", r.tunname}, cidr)
 	}
@@ -1445,11 +1536,15 @@ func (r *linuxRouter) delRoute(cidr netip.Prefix) error {
 	if err != nil {
 		return err
 	}
-	err = netlink.RouteDel(&netlink.Route{
-		LinkIndex: linkIndex,
-		Dst:       netipx.PrefixIPNet(cidr.Masked()),
-		Table:     r.routeTable(),
-	})
+	route := r.netlinkRoute(cidr, linkIndex, unix.RTN_UNICAST)
+	// IPv4 treats priority zero as a wildcard, and a gateway route might
+	// have replaced our route on the same interface at any priority.
+	if route.Table == mainRouteTable.Num {
+		if exists, err := r.hasNetlinkRoute(linkIndex, cidr); !exists {
+			return err
+		}
+	}
+	err = netlink.RouteDel(route)
 	if errors.Is(err, errESRCH) {
 		// Didn't exist to begin with.
 		return nil
@@ -1460,20 +1555,13 @@ func (r *linuxRouter) delRoute(cidr netip.Prefix) error {
 // delThrowRoute removes the throw route for the cidr. Fails if the route
 // doesn't exist, or if removing the route fails.
 func (r *linuxRouter) delThrowRoute(cidr netip.Prefix) error {
-	if !r.ipRuleAvailable {
-		return nil
-	}
-	if !r.getV6Available() && cidr.Addr().Is6() {
+	if !r.ipRuleAvailable || r.routeTableMain {
 		return nil
 	}
 	if r.useIPCommand() {
 		return r.delRouteDef([]string{"throw", normalizeCIDR(cidr)}, cidr)
 	}
-	err := netlink.RouteDel(&netlink.Route{
-		Dst:   netipx.PrefixIPNet(cidr.Masked()),
-		Table: r.routeTable(),
-		Type:  unix.RTN_THROW,
-	})
+	err := netlink.RouteDel(r.netlinkRoute(cidr, 0, unix.RTN_THROW))
 	if errors.Is(err, errESRCH) {
 		// Didn't exist to begin with.
 		return nil
@@ -1482,12 +1570,13 @@ func (r *linuxRouter) delThrowRoute(cidr netip.Prefix) error {
 }
 
 func (r *linuxRouter) delRouteDef(routeDef []string, cidr netip.Prefix) error {
-	if !r.getV6Available() && cidr.Addr().Is6() {
-		return nil
-	}
 	args := append([]string{"ip", "route", "del"}, routeDef...)
-	if r.ipRuleAvailable {
-		args = append(args, "table", tailscaleRouteTable.ipCmdArg())
+	args = r.appendRouteArgs(args, cidr)
+	if r.routeTable() == mainRouteTable.Num {
+		if exists, err := r.hasRoute(routeDef, cidr); !exists {
+			return err
+		}
+		args = append(args, "proto", "boot")
 	}
 	err := r.cmd.run(args...)
 	if err != nil {
@@ -1513,12 +1602,18 @@ func dashFam(ip netip.Addr) string {
 
 func (r *linuxRouter) hasRoute(routeDef []string, cidr netip.Prefix) (bool, error) {
 	args := append([]string{"ip", dashFam(cidr.Addr()), "route", "show"}, routeDef...)
-	if r.ipRuleAvailable {
-		args = append(args, "table", tailscaleRouteTable.ipCmdArg())
+	args = r.appendRouteArgs(args, cidr)
+	if r.routeTable() == mainRouteTable.Num {
+		args = append(args, "proto", "boot", "type", "unicast")
 	}
 	out, err := r.cmd.output(args...)
 	if err != nil {
 		return false, err
+	}
+	if r.routeTable() == mainRouteTable.Num {
+		// The dev selector also matches gateway and multipath routes.
+		fields := strings.Fields(string(out))
+		return len(fields) > 0 && !slices.Contains(fields, "via") && !slices.Contains(fields, "nexthop"), nil
 	}
 	return len(out) > 0, nil
 }
@@ -1541,12 +1636,186 @@ func (r *linuxRouter) linkIndex() (int, error) {
 	return link.Attrs().Index, nil
 }
 
-// routeTable returns the route table to use.
+// routeTable returns the effective table. Without policy routing the kernel
+// also uses main, so the same safeguards for shared routes must apply.
 func (r *linuxRouter) routeTable() int {
-	if r.ipRuleAvailable {
-		return tailscaleRouteTable.Num
+	if r.routeTableMain || !r.ipRuleAvailable {
+		return mainRouteTable.Num
 	}
-	return 0
+	return tailscaleRouteTable.Num
+}
+
+func (r *linuxRouter) routePriority(cidr netip.Prefix) int {
+	if r.routeMetric == 0 && cidr.Addr().Is6() {
+		return 1024 // Linux normalizes an IPv6 metric of zero to 1024.
+	}
+	return r.routeMetric
+}
+
+func (r *linuxRouter) netlinkRoute(cidr netip.Prefix, linkIndex, routeType int) *netlink.Route {
+	route := &netlink.Route{
+		LinkIndex: linkIndex,
+		Dst:       netipx.PrefixIPNet(cidr.Masked()),
+		Table:     r.routeTable(),
+		Type:      routeType,
+		Priority:  r.routePriority(cidr),
+	}
+	if route.Table == mainRouteTable.Num {
+		// Both ip and netlink add routes with this protocol by default.
+		// Specify it on deletion too, to exclude kernel and static routes.
+		route.Protocol = unix.RTPROT_BOOT
+	}
+	return route
+}
+
+func (r *routeBatch) hasNetlinkRoute(linkIndex int, cidr netip.Prefix) (bool, error) {
+	if r.mainRoutes != nil {
+		return r.mainRoutes.Contains(cidr.Masked()), nil
+	}
+	filter := &netlink.Route{Table: mainRouteTable.Num, LinkIndex: linkIndex}
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
+	if err != nil {
+		return false, err
+	}
+	r.mainRoutes = make(set.Set[netip.Prefix], len(routes))
+	for i := range routes {
+		if p, ok := r.mainRoutePrefix(&routes[i], linkIndex); ok {
+			r.mainRoutes.Add(p)
+		}
+	}
+	return r.mainRoutes.Contains(cidr.Masked()), nil
+}
+
+// mainRoutePrefix recognizes direct routes installed on the tunnel, including
+// an exact match left by an earlier daemon on a persistent interface.
+func (r *linuxRouter) mainRoutePrefix(route *netlink.Route, linkIndex int) (netip.Prefix, bool) {
+	if route.Table != mainRouteTable.Num || route.LinkIndex != linkIndex ||
+		route.Protocol != unix.RTPROT_BOOT || route.Type != unix.RTN_UNICAST ||
+		len(route.Gw) != 0 || len(route.MultiPath) != 0 {
+		return netip.Prefix{}, false
+	}
+	var p netip.Prefix
+	// The kernel can omit Dst for default routes.
+	switch route.Family {
+	case netlink.FAMILY_V4:
+		p = tsaddr.AllIPv4()
+	case netlink.FAMILY_V6:
+		p = tsaddr.AllIPv6()
+	default:
+		return netip.Prefix{}, false
+	}
+	if route.Dst != nil {
+		dst, ok := netipx.FromStdIPNet(route.Dst)
+		if !ok || dst.Addr().BitLen() != p.Addr().BitLen() {
+			return netip.Prefix{}, false
+		}
+		p = dst.Masked()
+	}
+	// RouteListFiltered doesn't implement RT_FILTER_PRIORITY.
+	return p, route.Priority == r.routePriority(p)
+}
+
+func (r *linuxRouter) appendRouteArgs(args []string, cidr netip.Prefix) []string {
+	if r.routeTableMain {
+		args = append(args, "table", "main")
+	} else if r.ipRuleAvailable {
+		args = append(args, "table", tailscaleRouteTable.ipCmdArg())
+	}
+	if r.routeMetric != 0 || r.routeTable() == mainRouteTable.Num {
+		args = append(args, "metric", strconv.Itoa(r.routePriority(cidr)))
+	}
+	return args
+}
+
+// linuxRouteOverridesFromEnv reads service-level routing settings before any
+// routes can be installed. An unset variable leaves that profile preference
+// unchanged. OpenWrt uses these to apply UCI configuration without a later
+// LocalAPI call that could briefly enable policy routing from a saved profile.
+func linuxRouteOverridesFromEnv() (table string, metric *int, err error) {
+	table = envknob.String("TS_ROUTE_TABLE")
+	switch table {
+	case "", "52", "main":
+	default:
+		return "", nil, fmt.Errorf("TS_ROUTE_TABLE must be 52 or main, got %q", table)
+	}
+	if value := envknob.String("TS_ROUTE_METRIC"); value != "" {
+		n, err := strconv.ParseInt(value, 10, 32)
+		if err != nil || n < 0 {
+			return "", nil, fmt.Errorf("TS_ROUTE_METRIC must be between 0 and 2147483647, got %q", value)
+		}
+		metric = new(int(n))
+	}
+	return table, metric, nil
+}
+
+func (r *linuxRouter) withRouteOverrides(cfg *router.Config) *router.Config {
+	if cfg == nil || (r.routeTableOverride == "" && r.routeMetricOverride == nil) {
+		return cfg
+	}
+	// Only the two scalar route settings change. Leave the slices shared.
+	overridden := *cfg
+	switch r.routeTableOverride {
+	case "52":
+		overridden.RouteTable = ""
+	case "main":
+		overridden.RouteTable = "main"
+	}
+	if r.routeMetricOverride != nil {
+		overridden.RouteMetric = *r.routeMetricOverride
+	}
+	return &overridden
+}
+
+func validateRouteConfig(cfg *router.Config) error {
+	if cfg.RouteMetric < 0 || cfg.RouteMetric > 1<<31-1 {
+		return errors.New("invalid Linux route metric")
+	}
+	if cfg.RouteTable != "" && cfg.RouteTable != "main" {
+		return errors.New("invalid Linux route table")
+	}
+	return nil
+}
+
+// reconfigureRouting runs under mu with a validated cfg. Delete routes
+// with their old table and metric first. On failure, retain the old settings
+// and the remaining routes so the next Set can retry cleanup accurately.
+func (r *linuxRouter) reconfigureRouting(cfg *router.Config) error {
+	main := cfg.RouteTable == "main"
+	wantPolicyRules := !main && r.ipRuleAvailable
+	wantPolicyRulesV6 := wantPolicyRules && r.getV6Available()
+	routesChanged := !r.routingConfigured || r.routeMetric != cfg.RouteMetric || r.routeTableMain != main
+	needRemoveRules := !wantPolicyRules && (r.policyRulesEnabled || !r.routingConfigured)
+	needInstallRules := wantPolicyRules && (!r.policyRulesEnabled || (wantPolicyRulesV6 && !r.policyRulesV6))
+	if !routesChanged && !needRemoveRules && !needInstallRules {
+		return nil
+	}
+	if needRemoveRules {
+		if err := r.disablePolicyRules(); err != nil {
+			return fmt.Errorf("removing IP rules for main table: %w", err)
+		}
+	}
+	if routesChanged {
+		if err := r.delRoutes(); err != nil {
+			return fmt.Errorf("removing routes before changing table or metric: %w", err)
+		}
+		r.routeMetric = cfg.RouteMetric
+		r.routeTableMain = main
+	}
+	if needInstallRules {
+		// A failed rule installation must be retried, even though the new route
+		// settings have already been selected.
+		r.routingConfigured = false
+		r.policyRulesEnabled = false
+		if err := r.addIPRules(); err != nil {
+			// Either family may have been partially installed.
+			r.policyRulesV6 = r.policyRulesV6 || wantPolicyRulesV6
+			return fmt.Errorf("adding IP rules: %w", err)
+		}
+		r.policyRulesEnabled = true
+		r.policyRulesV6 = wantPolicyRulesV6
+	}
+	r.routingConfigured = true
+	return nil
 }
 
 // upInterface brings up the tunnel interface.
@@ -1662,8 +1931,8 @@ func (f addrFamily) netlinkInt() int {
 	panic("illegal")
 }
 
-func (r *linuxRouter) addrFamilies() []addrFamily {
-	if r.getV6Available() {
+func addrFamilies(includeV6 bool) []addrFamily {
+	if includeV6 {
 		return []addrFamily{v4, v6}
 	}
 	return []addrFamily{v4}
@@ -1673,7 +1942,7 @@ func (r *linuxRouter) addrFamilies() []addrFamily {
 // routing loops. If the rule exists and appears to be a
 // tailscale-managed rule, it is gracefully replaced.
 func (r *linuxRouter) addIPRules() error {
-	if !r.ipRuleAvailable {
+	if !r.ipRuleAvailable || r.routeTableMain {
 		return nil
 	}
 
@@ -1827,14 +2096,14 @@ func ipRules() []netlink.Rule {
 
 // justAddIPRules adds policy routing rule without deleting any first.
 func (r *linuxRouter) justAddIPRules() error {
-	if !r.ipRuleAvailable {
+	if !r.ipRuleAvailable || r.routeTableMain {
 		return nil
 	}
 	if r.useIPCommand() {
 		return r.addIPRulesWithIPCommand()
 	}
 	var errAcc error
-	for _, family := range r.addrFamilies() {
+	for _, family := range addrFamilies(r.getV6Available()) {
 		for _, ru := range ipRules() {
 			// Note: r is a value type here; safe to mutate it.
 			ru.Family = family.netlinkInt()
@@ -1863,7 +2132,7 @@ func (r *linuxRouter) justAddIPRules() error {
 func (r *linuxRouter) addIPRulesWithIPCommand() error {
 	rg := newRunGroup(nil, r.cmd)
 
-	for _, family := range r.addrFamilies() {
+	for _, family := range addrFamilies(r.getV6Available()) {
 		for _, rule := range ipRules() {
 			args := []string{
 				"ip", family.dashArg(),
@@ -1890,28 +2159,40 @@ func (r *linuxRouter) addIPRulesWithIPCommand() error {
 	return rg.ErrAcc
 }
 
-// delRoutes removes any local routes that we added that would not be
-// cleaned up on interface down.
+// delRoutes removes routes explicitly managed by this instance, including
+// routes in the shared main table. Never flush a table shared with the host.
 func (r *linuxRouter) delRoutes() error {
-	for rt := range r.localRoutes {
-		if err := r.delThrowRoute(rt); err != nil {
-			r.logf("failed to delete throw route(%q): %v", rt, err)
-		}
+	routeErr := r.setRoutes(nil)
+	var throwErr error
+	r.localRoutes, throwErr = cidrDiff("localRoute", r.localRoutes, nil, r.addThrowRoute, r.delThrowRoute, r.logf)
+	return errors.Join(routeErr, throwErr)
+}
+
+// disablePolicyRules stops the restoration timer from reinstalling rules.
+// Mark the configuration incomplete until cleanup succeeds so that a failed
+// rule deletion is retried even when the next Set also requests main.
+func (r *linuxRouter) disablePolicyRules() error {
+	r.policyRulesEnabled = false
+	r.routingConfigured = false
+	if err := r.delIPRules(); err != nil {
+		return err
 	}
+	r.policyRulesV6 = false
 	return nil
 }
 
-// delIPRules removes the policy routing rules that avoid
-// tailscaled routing loops, if it exists.
+// delIPRules removes the policy routing rules that avoid routing loops.
 func (r *linuxRouter) delIPRules() error {
 	if !r.ipRuleAvailable {
 		return nil
 	}
+	// Policy rules are global. They survive IPv6 being disabled on the tun.
+	families := addrFamilies(r.policyRulesV6 || (r.nfr != nil && r.nfr.HasIPV6()))
 	if r.useIPCommand() {
-		return r.delIPRulesWithIPCommand()
+		return r.delIPRulesWithIPCommand(families)
 	}
 	var errAcc error
-	for _, family := range r.addrFamilies() {
+	for _, family := range families {
 		for _, ru := range ipRules() {
 			// Note: r is a value type here; safe to mutate it.
 			// When deleting rules, we want to be a bit specific (mention which
@@ -1940,7 +2221,7 @@ func (r *linuxRouter) delIPRules() error {
 	return errAcc
 }
 
-func (r *linuxRouter) delIPRulesWithIPCommand() error {
+func (r *linuxRouter) delIPRulesWithIPCommand(families []addrFamily) error {
 	// Error codes: 'ip rule' returns error code 2 if the rule is a
 	// duplicate (add) or not found (del). It returns a different code
 	// for syntax errors. This is also true of busybox.
@@ -1949,7 +2230,7 @@ func (r *linuxRouter) delIPRulesWithIPCommand() error {
 	// unknown rules during deletion.
 	rg := newRunGroup([]int{2, 254}, r.cmd)
 
-	for _, family := range r.addrFamilies() {
+	for _, family := range families {
 		// When deleting rules, we want to be a bit specific (mention which
 		// table we were routing to) but not *too* specific (fwmarks, etc).
 		// That leaves us some flexibility to change these values in later
@@ -2017,6 +2298,13 @@ func (r *linuxRouter) delStatefulRuleLocked() error {
 	}
 
 	return r.nfr.DelStatefulRule(r.tunname)
+}
+
+func withoutIPv6(prefixes []netip.Prefix) []netip.Prefix {
+	if !slices.ContainsFunc(prefixes, tsaddr.PrefixIs6) {
+		return prefixes
+	}
+	return slices.DeleteFunc(slices.Clone(prefixes), tsaddr.PrefixIs6)
 }
 
 // cidrDiff calls add and del as needed to make the set of prefixes in

@@ -154,6 +154,9 @@ func TestUserspaceEngineReconfigDNSAfterRouterError(t *testing.T) {
 	} else if !errors.Is(err, routerErr) {
 		t.Errorf("Reconfig error = %v; want it to wrap the router error %v", err, routerErr)
 	}
+	if err := e.Reconfig(cfg, &router.Config{}, &dns.Config{}); !errors.Is(err, routerErr) {
+		t.Errorf("Reconfig with unchanged routes after failure = %v, want retry returning %v", err, routerErr)
+	}
 }
 
 func TestUserspaceEnginePortReconfig(t *testing.T) {
